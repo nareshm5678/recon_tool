@@ -139,10 +139,40 @@ def _sf_block(sf_enhanced: Dict) -> Table:
     if not sf_enhanced:
         rows.append(["Status", "No SpiderFoot enhancement provided"])
     else:
-        modules = sf_enhanced.get("modules_used") or (sf_enhanced.get("results") or {}).get("modules_run") or []
-        events_found = (sf_enhanced.get("results") or {}).get("events_found")
-        rows.append(["Modules Used", _fmt(modules) or "N/A"])
-        rows.append(["Events Found", _fmt(events_found) or "N/A"])
+        res = sf_enhanced.get("results") or {}
+        modules = (sf_enhanced.get("modules_used")
+                   or res.get("modules_run")
+                   or [])
+        events_found = res.get("events_found")
+        diffs = res.get("diffs") or {}
+        summary = res.get("summary") or {}
+        by_type = summary.get("by_type") or (res.get("correlations") or {}).get("by_type") or {}
+        risk_overall = (res.get("risk") or {}).get("overall") or {}
+        by_host = (res.get("correlations") or {}).get("by_host") or {}
+
+        # Top event types (compact string)
+        try:
+            top_types = ", ".join([f"{k}:{v}" for k, v in sorted(by_type.items(), key=lambda kv: kv[1], reverse=True)[:5]])
+        except Exception:
+            top_types = ""
+
+        # Top hosts with SF correlations
+        try:
+            hosts_sorted = sorted([(h, (d or {}).get("events_count", 0)) for h, d in by_host.items()], key=lambda x: x[1], reverse=True)
+            top_hosts = ", ".join([f"{h}:{c}" for h, c in hosts_sorted[:3]])
+        except Exception:
+            top_hosts = ""
+
+        rows.extend([
+            ["Modules Used", _fmt(modules) or "N/A"],
+            ["Events Found", _fmt(events_found) or "N/A"],
+            ["New Subdomains", str(len(diffs.get("new_subdomains", []) or []))],
+            ["New IPs", str(len(diffs.get("new_ips", []) or []))],
+            ["New Emails", str(len(diffs.get("new_emails", []) or []))],
+            ["Top Event Types", top_types or "N/A"],
+            ["Risk Level", (risk_overall.get("level") or "N/A") + (f" (score {risk_overall.get('score')})" if risk_overall.get('score') is not None else "")],
+            ["Top Hosts (correlated)", top_hosts or "N/A"],
+        ])
 
     t = Table(rows, hAlign="LEFT", colWidths=[150, 350])
     t.setStyle(TableStyle([

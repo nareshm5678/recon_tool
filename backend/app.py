@@ -26,6 +26,7 @@ from datetime import datetime, timezone
 from queue import Queue
 import signal
 import time as time_module
+from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FuturesTimeoutError
 
 # Core Flask imports (required)
 from flask import Flask, request, jsonify, send_file
@@ -38,10 +39,16 @@ except Exception:
 
 # Dynamic imports with fallbacks
 def safe_import(module_name, package=None):
-    """Safely import a module, return None if not available"""
+    """Safely import a module (including submodules), return None if not available"""
     try:
         if package:
-            return __import__(f"{package}.{module_name}", fromlist=[module_name])
+            target = f"{package}.{module_name}"
+            leaf = module_name.split('.')[-1]
+            return __import__(target, fromlist=[leaf])
+        # Handle submodules like 'dns.resolver'
+        if '.' in module_name:
+            leaf = module_name.split('.')[-1]
+            return __import__(module_name, fromlist=[leaf])
         return __import__(module_name)
     except ImportError:
         return None
@@ -82,6 +89,13 @@ CENSYS_ID = os.environ.get("CENSYS_ID")
 CENSYS_SECRET = os.environ.get("CENSYS_SECRET")
 PORT = int(os.environ.get("PORT", 5000))
 
+# Global scan timeouts in seconds (future-proof, configurable)
+SCAN_TIMEOUTS = {
+    "quick": 240,   # 4 minutes
+    "normal": 420,  # 7 minutes
+    "deep": 900     # 15 minutes
+}
+
 TOP_PORTS = [21, 22, 23, 25, 53, 80, 110, 111, 135, 139, 143, 389,
              443, 445, 465, 587, 636, 993, 995, 1723, 3306, 3389, 5900, 8080, 8443]
 
@@ -109,7 +123,14 @@ def save_output(target, data):
 
     csv_path = os.path.join(outdir, f"summary_{timestamp}.csv")
     with open(csv_path, "w", newline="") as csvf:
-        writer = csv.writer(csvf)
+        writer = csv.writer(
+            csvf,
+            delimiter=",",
+            quotechar='"',
+            quoting=csv.QUOTE_MINIMAL,
+            doublequote=True,
+            escapechar="\\"
+        )
         writer.writerow(["hostname", "ip", "open_ports", "services"])
         for h in data.get("hosts", []):
             writer.writerow([
@@ -203,32 +224,54 @@ def dns_resolve(hostname, timeout=3.0):
         print(f"No IPs resolved for {hostname}")
     return list(ips)
 
-def whois_lookup(domain):
+def whois_lookup(domain, timeout_seconds=30):
+    """WHOIS lookup with a hard timeout to avoid hangs.
+    Tries python-whois first within timeout, then falls back to subprocess with timeout.
+    """
+    # Attempt python-whois with a bounded thread
     if whois_module:
-        try:
-            w = whois_module.whois(domain)
-            return {
-                "domain_name": w.domain_name,
-                "registrar": w.registrar,
-                "whois": str(w),
-                "creation_date": str(w.creation_date),
-                "expiration_date": str(w.expiration_date),
-                "name_servers": w.name_servers,
-                "emails": w.emails,
-                "nets": w.nets if hasattr(w, 'nets') else None,
-                "cidr": w.cidr if hasattr(w, 'cidr') else None
-            }
-        except Exception as e:
-            print(f"WHOIS lookup failed for {domain}: {str(e)}")
-    
-    # Fallback to subprocess whois
+        holder = {"res": None, "err": None}
+
+        def _call():
+            try:
+                w = whois_module.whois(domain)
+                holder["res"] = w
+            except Exception as e:
+                holder["err"] = str(e)
+
+        t = threading.Thread(target=_call, daemon=True)
+        t.start()
+        t.join(timeout_seconds)
+        if t.is_alive():
+            print(f"WHOIS python lookup timed out for {domain} after {timeout_seconds}s")
+        else:
+            if holder["res"] is not None:
+                try:
+                    w = holder["res"]
+                    return {
+                        "domain_name": getattr(w, 'domain_name', None),
+                        "registrar": getattr(w, 'registrar', None),
+                        "whois": str(w),
+                        "creation_date": str(getattr(w, 'creation_date', None)),
+                        "expiration_date": str(getattr(w, 'expiration_date', None)),
+                        "name_servers": getattr(w, 'name_servers', None),
+                        "emails": getattr(w, 'emails', None),
+                        "nets": w.nets if hasattr(w, 'nets') else None,
+                        "cidr": w.cidr if hasattr(w, 'cidr') else None
+                    }
+                except Exception as e:
+                    print(f"WHOIS parse failed for {domain}: {str(e)}")
+            elif holder["err"]:
+                print(f"WHOIS python error for {domain}: {holder['err']}")
+
+    # Fallback to subprocess whois with timeout
     try:
-        result = subprocess.run(['whois', domain], capture_output=True, text=True, timeout=30)
+        result = subprocess.run(['whois', domain], capture_output=True, text=True, timeout=timeout_seconds)
         if result.returncode == 0:
             return {"whois": result.stdout, "source": "subprocess"}
     except Exception as e:
         print(f"Subprocess whois failed for {domain}: {str(e)}")
-    
+
     return {"error": "WHOIS not available"}
 
 def crt_sh_subdomains(domain):
@@ -532,7 +575,7 @@ def parse_shodan_cves(ip, shodan_data):
     except Exception:
         return []
 
-def run_harvester_subprocess(domain, limit=200):
+def run_harvester_subprocess(domain, limit=200, timeout_seconds=120):
     """Run theHarvester via subprocess"""
     emails = set()
     hostnames = set()
@@ -549,7 +592,7 @@ def run_harvester_subprocess(domain, limit=200):
     for cmd in commands:
         try:
             print(f"Running: {' '.join(cmd)}")
-            result = subprocess.run(cmd, cwd=theharvester_dir, capture_output=True, text=True, timeout=120)
+            result = subprocess.run(cmd, cwd=theharvester_dir, capture_output=True, text=True, timeout=timeout_seconds)
             if result.returncode == 0:
                 output = (result.stdout or "") + "\n" + (result.stderr or "")
                 # Parse emails
@@ -574,12 +617,12 @@ def run_harvester_subprocess(domain, limit=200):
     
     return {"emails": list(emails), "hosts": list(hostnames)}
 
-def get_typosquats_subprocess(domain):
+def get_typosquats_subprocess(domain, timeout_seconds=60):
     """Run dnstwist via subprocess"""
     try:
         print(f"Running dnstwist subprocess for {domain}")
         result = subprocess.run(['dnstwist', '--format', 'json', domain], 
-                              capture_output=True, text=True, timeout=60)
+                              capture_output=True, text=True, timeout=timeout_seconds)
         if result.returncode == 0:
             data = json.loads(result.stdout)
             registered = [d['domain'] for d in data[1:] if d.get('dns_a') or d.get('dns_aaaa')]
@@ -595,6 +638,11 @@ def get_mx_records(domain):
     if dns_resolver:
         try:
             resolver = dns_resolver.Resolver()
+            try:
+                # Keep MX resolution bounded
+                resolver.lifetime = 6
+            except Exception:
+                pass
             print(f"Querying MX records for {domain}")
             answers = resolver.resolve(domain, 'MX')
             for r in answers:
@@ -620,7 +668,7 @@ def get_mx_records(domain):
             print(f"MX subprocess failed for {domain}: {e}")
     return mx
 
-def run_sublist3r_subprocess(domain):
+def run_sublist3r_subprocess(domain, timeout_seconds=120):
     """Run Sublist3r via subprocess"""
     subdomains = []
     commands = [
@@ -632,7 +680,7 @@ def run_sublist3r_subprocess(domain):
     for cmd in commands:
         try:
             print(f"Running: {' '.join(cmd)}")
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_seconds)
             if result.returncode == 0:
                 output_lines = result.stdout.split('\n')
                 for line in output_lines:
@@ -650,29 +698,18 @@ def run_sublist3r_subprocess(domain):
 
 def map_services_to_sf_modules(services):
     """Map user service selections to SpiderFoot modules"""
-    mapping = {
-        "domainSubdomain": ["sfp_dnsresolve", "sfp_crt", "sfp_certspotter", "sfp_dnsbrute"],
-        "techFingerprint": ["sfp_builtwith", "sfp_whatcms", "sfp_webanalytics", "sfp_webframework"],
-        "portScan": ["sfp_portscan_tcp", "sfp_shodan", "sfp_censys"],
-        "employeeData": ["sfp_hunter", "sfp_emailformat", "sfp_github", "sfp_names"],
-        "cloudExposure": ["sfp_azureblobstorage", "sfp_s3bucket", "sfp_digitaloceanspace"],
-        "cveMapping": ["sfp_cve", "sfp_vulndb", "sfp_xforce"]
-    }
-    
-    modules = []
-    for service, enabled in services.items():
-        if enabled and service in mapping:
-            modules.extend(mapping[service])
-    
-    # Remove duplicates while preserving order
-    seen = set()
-    unique_modules = []
-    for module in modules:
-        if module not in seen:
-            seen.add(module)
-            unique_modules.append(module)
-    
-    return unique_modules
+    # Enhancement uses a limited set of enrichment modules only,
+    # to avoid overlapping with custom recon logic.
+    desired = [
+        # Keyless enrichment set to produce value without external API credentials
+        "sfp_github",           # public code references (no auth required, but rate-limited)
+        "sfp_spider",           # crawl to produce TARGET_WEB_CONTENT for analytics
+        "sfp_dnsraw",           # PROVIDER_DNS + DNS_TEXT for analytics/zone xfer
+        "sfp_webanalytics",     # tracking IDs -> cross-domain discovery
+        "sfp_dnszonexfer",      # DNS misconfigurations (attempted if NS allow AXFR)
+        "sfp_archiveorg"        # wayback links that can reveal extra subdomains/paths
+    ]
+    return desired
 
 def extract_all_ips(results):
     """Extract all unique IPs from scan results"""
@@ -702,14 +739,6 @@ def extract_all_ports(results):
 def run_spiderfoot_with_injection(domain, modules, seed_data):
     """Run SpiderFoot with selective modules and injected seed data"""
     try:
-        # Create temporary file with seed data for SpiderFoot
-        import tempfile
-        seed_file = None
-        
-        with tempfile.NamedTemporaryFile(mode='w', suffix='.json', delete=False) as f:
-            json.dump(seed_data, f)
-            seed_file = f.name
-        
         # Build SpiderFoot command with selective modules
         spiderfoot_dir = os.path.join(os.path.dirname(__file__), "spiderfoot")
         if not os.path.isdir(spiderfoot_dir):
@@ -717,46 +746,193 @@ def run_spiderfoot_with_injection(domain, modules, seed_data):
         
         # Join modules with comma
         modules_str = ",".join(modules) if modules else "sfp_dnsresolve"
-        
-        cmd = [
-            sys.executable, 
-            "sf.py", 
-            "-t", domain,
-            "-m", modules_str,
-            "-s", domain,
-            "-q"  # Quiet mode
-        ]
-        
-        print(f"Running selective SpiderFoot: {' '.join(cmd)}")
-        print(f"Using modules: {modules_str}")
-        print(f"Seed data: {len(seed_data.get('subdomains', []))} subdomains, {len(seed_data.get('ips', []))} IPs")
-        
-        result = subprocess.run(
-            cmd, 
-            cwd=spiderfoot_dir, 
-            capture_output=True, 
-            text=True, 
-            timeout=180  # 3 minute timeout for enhancement
-        )
-        
-        # Parse SpiderFoot output
-        output_lines = result.stdout.split('\n') if result.stdout else []
-        events = []
-        
-        for line in output_lines:
-            if line.strip():
-                # Basic parsing - can be enhanced based on SpiderFoot output format
-                events.append(line.strip())
-        
-        # Clean up seed file
-        if seed_file and os.path.exists(seed_file):
-            os.remove(seed_file)
-        
+        # Embed-mode timeouts to keep enhancement responsive
+        env_vars = os.environ.copy()
+        env_vars.setdefault("SPIDERFOOT_HARD_TIMEOUT", "60")
+        env_vars.setdefault("SPIDERFOOT_EMBED_POSTPROC_TIMEOUT", "8")
+
+        print(f"Using SpiderFoot modules: {modules_str}")
+        print(f"Seed data: {len(seed_data.get('subdomains', []))} subdomains, {len(seed_data.get('ips', []))} IPs, {len(seed_data.get('emails', []))} emails")
+
+        # Helper: run a single SpiderFoot scan for a target and parse output
+        def run_one_target(target: str):
+            cmd_local = [
+                sys.executable,
+                "sf.py",
+                "-t", target,
+                "-m", modules_str,
+                "-s", target,
+                "-o", "json",
+                "-q"
+            ]
+            print(f"Running selective SpiderFoot: {' '.join(cmd_local)}")
+            result_local = subprocess.run(
+                cmd_local,
+                cwd=spiderfoot_dir,
+                capture_output=True,
+                text=True,
+                timeout=120,
+                env=env_vars
+            )
+            out = result_local.stdout or ""
+            pevents = []
+            p_by_type = {}
+            p_by_module = {}
+            p_sample = []
+            p_found = 0
+            # Robust JSON parsing
+            try:
+                text = out.strip()
+                parsed = False
+                # Case 1: pure JSON array
+                if text.startswith("[") and text.endswith("]"):
+                    try:
+                        arr = json.loads(text)
+                        if isinstance(arr, list):
+                            pevents = arr
+                            parsed = True
+                    except Exception:
+                        pass
+                # Case 2: embedded array within logs
+                if not parsed:
+                    i = text.find("[")
+                    j = text.rfind("]")
+                    if i != -1 and j != -1 and j > i:
+                        try:
+                            payload = text[i:j+1]
+                            arr = json.loads(payload)
+                            if isinstance(arr, list):
+                                pevents = arr
+                                parsed = True
+                        except Exception:
+                            pass
+                # Case 3: JSON-lines (objects per line)
+                if not parsed:
+                    objs = []
+                    for line in out.splitlines():
+                        l = line.strip()
+                        if not l:
+                            continue
+                        si = l.find("{")
+                        sj = l.rfind("}")
+                        if si != -1 and sj != -1 and sj > si:
+                            frag = l[si:sj+1]
+                            try:
+                                obj = json.loads(frag)
+                                if isinstance(obj, dict):
+                                    objs.append(obj)
+                            except Exception:
+                                continue
+                    if objs:
+                        pevents = objs
+                        parsed = True
+                # Summaries and samples
+                if parsed:
+                    p_found = len(pevents)
+                    for ev in pevents:
+                        try:
+                            et = ev.get("type") or ev.get("_type") or "UNKNOWN"
+                            mod = ev.get("module") or ev.get("_module") or "unknown"
+                            p_by_type[et] = p_by_type.get(et, 0) + 1
+                            p_by_module[mod] = p_by_module.get(mod, 0) + 1
+                        except Exception:
+                            pass
+                    p_sample = pevents[:100]
+                else:
+                    # Fallback: line-based capture for visibility
+                    lines = [l.strip() for l in out.splitlines() if l.strip()]
+                    p_found = len(lines)
+                    p_sample = lines[:100]
+                    # Synthesize minimal events so downstream enrichment can still work
+                    pevents = [{"type": "RAW", "data": l, "module": "sfp__stor_stdout"} for l in lines]
+            except Exception:
+                pass
+            return pevents, p_by_type, p_by_module, p_sample, p_found
+
+        # Aggregated results across all targets
+        parsed_events = []
+        by_type = {}
+        by_module = {}
+        events_sample = []
+        events_found = 0
+
+        # Select up to 3 additional seed subdomains to probe for incremental intel
+        seed_subs = [s for s in (seed_data.get("subdomains") or []) if isinstance(s, str)]
+        # Deduplicate and exclude the primary domain
+        seen = set([domain.lower()])
+        extra_targets = []
+        # Prefer scanning www.<domain> for analytics discovery
+        www = f"www.{domain}".lower()
+        if www not in seen:
+            extra_targets.append(www)
+            seen.add(www)
+        for s in seed_subs:
+            sl = s.lower()
+            if sl not in seen and sl.endswith(domain.lower()):
+                extra_targets.append(s)
+                seen.add(sl)
+            if len(extra_targets) >= 3:
+                break
+
+        # Add up to 2 emails as targets (for breach checks etc.)
+        seed_emails = [e for e in (seed_data.get("emails") or []) if isinstance(e, str)]
+        for e in seed_emails:
+            el = e.lower()
+            if el not in seen and "@" in el:
+                extra_targets.append(e)
+                seen.add(el)
+            if sum(1 for t in extra_targets if "@" in t) >= 2:
+                break
+
+        # Add up to 1 IP as target
+        seed_ips = [ip for ip in (seed_data.get("ips") or []) if isinstance(ip, str)]
+        for ip in seed_ips:
+            ipl = ip.strip()
+            if ipl and ipl not in seen:
+                extra_targets.append(ip)
+                seen.add(ipl)
+                break
+
+        # Always run for the primary domain first
+        pe, bt, bm, es, ef = run_one_target(domain)
+        if pe:
+            parsed_events.extend(pe)
+        events_found += ef
+        if len(events_sample) < 100:
+            events_sample.extend(es[: max(0, 100 - len(events_sample))])
+        for k, v in bt.items():
+            by_type[k] = by_type.get(k, 0) + v
+        for k, v in bm.items():
+            by_module[k] = by_module.get(k, 0) + v
+
+        for tgt in extra_targets:
+            pe, bt, bm, es, ef = run_one_target(tgt)
+            # Merge JSON events (bounded later)
+            if pe:
+                parsed_events.extend(pe)
+            events_found += ef
+            # Keep only a small rolling sample for UI
+            if len(events_sample) < 100:
+                events_sample.extend(es[: max(0, 100 - len(events_sample))])
+            for k, v in bt.items():
+                by_type[k] = by_type.get(k, 0) + v
+            for k, v in bm.items():
+                by_module[k] = by_module.get(k, 0) + v
+
         return {
             "status": "success",
             "modules_run": modules,
-            "events_found": len(events),
-            "events": events[:100],  # Limit to first 100 events
+            "events_found": events_found,
+            "targets_scanned": [domain] + extra_targets,
+            # Show a small sample for UI while keeping payload reasonable
+            "events_sample": events_sample,
+            # Provide parsed events (bounded) for further processing in enhancement steps
+            "parsed_events": (parsed_events[:1000] if parsed_events else []),
+            # Basic summaries when JSON was available
+            "summary": {
+                "by_type": by_type,
+                "by_module": by_module
+            },
             "seed_data_used": {
                 "subdomains": len(seed_data.get("subdomains", [])),
                 "ips": len(seed_data.get("ips", [])),
@@ -901,8 +1077,8 @@ def run_recon(target, options=None, job_id=None):
     start_time = datetime.now(timezone.utc)
     result = {
         "target": domain,
-        "timestamp": start_time.isoformat() + "Z",
-        "start_time": start_time.isoformat() + "Z",
+        "timestamp": start_time.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "start_time": start_time.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "recon_type": recon_type,
         "services_used": services,
         "subdomains": [],
@@ -925,12 +1101,8 @@ def run_recon(target, options=None, job_id=None):
     # Configure scan parameters based on recon type
     scan_config = get_scan_config(recon_type, services)
     
-    # Add timeout limits based on scan type
-    max_duration = {
-        "quick": 180,    # 3 minutes
-        "normal": 450,   # 7.5 minutes  
-        "deep": 900     # 15 minutes
-    }.get(recon_type, 900)
+    # Add timeout limits based on scan type (from SCAN_TIMEOUTS)
+    max_duration = SCAN_TIMEOUTS.get(recon_type, SCAN_TIMEOUTS["deep"])
     
     def check_cancelled():
         return job_id and job_id in CANCELLED_JOBS
@@ -939,12 +1111,75 @@ def run_recon(target, options=None, job_id=None):
         elapsed = (datetime.now(timezone.utc) - start_time).total_seconds()
         return elapsed > max_duration
     
+    def time_left_seconds(default=60):
+        try:
+            elapsed = (datetime.now(timezone.utc) - start_time).total_seconds()
+            remaining = max_duration - elapsed
+            return max(1, int(remaining))
+        except Exception:
+            return default
+
+    # Helper to finalize results and persist partial output on early exit
+    def finalize(status_label: str):
+        # Compute timing
+        end_time = datetime.now(timezone.utc)
+        result["end_time"] = end_time.strftime("%Y-%m-%dT%H:%M:%SZ")
+        result["duration_seconds"] = int((end_time - start_time).total_seconds())
+        result["duration_formatted"] = format_duration(result["duration_seconds"])
+
+        # Flags and messaging
+        if status_label == "cancelled":
+            result["cancelled"] = True
+        if status_label == "timeout":
+            result["timeout"] = True
+            result.setdefault("warnings", []).append("⚠️ Scan exceeded time limit. Showing partial results.")
+
+        # Derive spiderfoot status if any
+        spiderfoot_status = "not_run"
+        if result.get("spiderfoot_events") and isinstance(result["spiderfoot_events"], list) and result["spiderfoot_events"]:
+            first_event = result["spiderfoot_events"][0]
+            if isinstance(first_event, dict) and "status" in first_event:
+                spiderfoot_status = first_event["status"]
+
+        # Update summary
+        result["summary"] = {
+            "num_subdomains": len(result.get("subdomains", [])),
+            "num_hosts": len(result.get("hosts", [])),
+            "num_emails": len((result.get("harvester") or {}).get("emails", [])),
+            "github_hits": len(result.get("github_hits", [])),
+            "paste_hits": len(result.get("paste_hits", [])),
+            "spiderfoot_status": spiderfoot_status
+        }
+
+        # Save partial results
+        try:
+            json_path, csv_path = save_output(domain, result)
+            result["output_files"] = {"json": json_path, "csv": csv_path}
+        except Exception as e:
+            print(f"Failed to save output: {e}")
+            result["save_error"] = str(e)
+
+        # Set final status
+        if status_label in ("cancelled", "timeout"):
+            result["status"] = status_label
+            print(f"Recon {status_label} for {domain} after {result['duration_formatted']}")
+        else:
+            result["status"] = "completed"
+            print(f"Recon completed for {domain} in {result['duration_formatted']}")
+        return result
+
+    # Reasonable parallelism based on scan depth
+    max_workers = {"quick": 8, "normal": 16, "deep": 24}.get(recon_type, 12)
+    
     # WHOIS lookup
     if scan_config.get("enable_whois", True):
         if check_cancelled():
             result["cancelled"] = True
-            return result
-        result["whois"] = whois_lookup(domain)
+            return finalize("cancelled")
+        if check_timeout():
+            result["timeout"] = True
+            return finalize("timeout")
+        result["whois"] = whois_lookup(domain, timeout_seconds=min(30, time_left_seconds(30)))
         # Merge WHOIS emails into email intelligence results for UI display
         try:
             we = result["whois"].get("emails") if isinstance(result.get("whois"), dict) else None
@@ -974,7 +1209,7 @@ def run_recon(target, options=None, job_id=None):
         if check_cancelled() or check_timeout():
             result["cancelled"] = check_cancelled()
             result["timeout"] = check_timeout()
-            return result
+            return finalize("cancelled" if check_cancelled() else "timeout")
         print(f"Running subdomain enumeration for {domain}")
         wl = options.get("wordlist") if options else DEFAULT_WORDS
         if isinstance(wl, str) and os.path.exists(wl):
@@ -982,60 +1217,65 @@ def run_recon(target, options=None, job_id=None):
                 wl = [l.strip() for l in f if l.strip()]
         elif not isinstance(wl, list):
             wl = DEFAULT_WORDS
-
-        # 1. Sublist3r subprocess
-        if scan_config.get("enable_sublist3r", False):
-            if check_cancelled() or check_timeout():
-                result["cancelled"] = check_cancelled()
-                result["timeout"] = check_timeout()
-                return result
+        # Run subdomain sources in parallel and merge
+        subdomain_candidates = set()
+        try:
+            ex = ThreadPoolExecutor(max_workers=3)
             try:
-                sublist3r_subs = run_sublist3r_subprocess(domain)
-                result["subdomains"].extend(sublist3r_subs[:scan_config.get("max_subdomains", 50)])
-            except Exception as e:
-                print(f"Sublist3r subprocess error: {e}")
+                futures = {}
+                if scan_config.get("enable_sublist3r", False):
+                    futures["sublist3r"] = ex.submit(run_sublist3r_subprocess, domain, min(120, time_left_seconds(120)))
+                if scan_config.get("enable_crt_sh", True):
+                    futures["crt_sh"] = ex.submit(crt_sh_subdomains, domain)
+                if scan_config.get("enable_bruteforce", False):
+                    futures["bruteforce"] = ex.submit(dns_bruteforce, domain, threads=scan_config.get("subdomain_threads", 10))
 
-        # 2. CRT.sh lookup (if enabled)
-        if scan_config.get("enable_crt_sh", True):
-            try:
-                crt_subs = crt_sh_subdomains(domain)
-                for sub in crt_subs[:scan_config.get("max_subdomains", 50)]:
-                    if sub not in result["subdomains"]:
-                        result["subdomains"].append(sub)
-            except Exception as e:
-                print(f"CRT.sh error: {e}")
-
-        # DNS bruteforce
-        if scan_config.get("enable_bruteforce", False):
-            if check_cancelled() or check_timeout():
-                result["cancelled"] = check_cancelled()
-                result["timeout"] = check_timeout()
-                return result
-            bruteforce_results = dns_bruteforce(domain, threads=scan_config.get("subdomain_threads", 10))
-            for subdomain, ips in bruteforce_results:
-                if subdomain not in result["subdomains"]:
-                    result["subdomains"].append(subdomain)
+                for name, fut in futures.items():
+                    try:
+                        res = fut.result(timeout=time_left_seconds(90))
+                        if name == "sublist3r" and isinstance(res, list):
+                            subdomain_candidates.update(res[:scan_config.get("max_subdomains", 50)])
+                        elif name == "crt_sh" and isinstance(res, list):
+                            for sub in res[:scan_config.get("max_subdomains", 50)]:
+                                subdomain_candidates.add(sub)
+                        elif name == "bruteforce" and isinstance(res, list):
+                            for subdomain, _ips in res:
+                                subdomain_candidates.add(subdomain)
+                    except FuturesTimeoutError:
+                        print(f"Subdomain source '{name}' timed out for {domain}")
+                    except Exception as e:
+                        print(f"Subdomain source '{name}' error for {domain}: {e}")
+            finally:
+                try:
+                    ex.shutdown(wait=False, cancel_futures=True)
+                except TypeError:
+                    # cancel_futures not available on very old Python, fallback
+                    ex.shutdown(wait=False)
+        except Exception as e:
+            print(f"Subdomain enumeration parallel error for {domain}: {e}")
 
         # 4. theHarvester subprocess moved to independent OSINT stage below
 
-        # Note: Removed duplicate CRT.sh fetch to prevent unbounded subdomain growth
-
         # Fallback if no subdomains found
-        if not result["subdomains"]:
-            fallback_subs = crt_sh_subdomains(domain)
-            result["subdomains"].extend(fallback_subs[:10])  # Limit fallback
+        if not subdomain_candidates:
+            try:
+                fallback_subs = crt_sh_subdomains(domain)
+                for s in fallback_subs[:10]:
+                    subdomain_candidates.add(s)
+            except Exception as e:
+                print(f"Subdomain fallback error for {domain}: {e}")
 
         # Enforce a global subdomain cap and deduplicate across sources
-        result["subdomains"] = sorted(set(result["subdomains"]))[:scan_config.get("max_subdomains", 50)]
+        result["subdomains"] = sorted(set(subdomain_candidates))[:scan_config.get("max_subdomains", 50)]
 
     # Email harvesting (theHarvester) - independent of subdomain enumeration
     if scan_config.get("enable_harvester", False):
         if check_cancelled() or check_timeout():
             result["cancelled"] = check_cancelled()
             result["timeout"] = check_timeout()
-            return result
+            return finalize("cancelled" if check_cancelled() else "timeout")
         try:
-            hv = run_harvester_subprocess(domain)
+            hv = run_harvester_subprocess(domain, timeout_seconds=min(120, time_left_seconds(120)))
             if isinstance(hv, dict):
                 result["harvester"] = hv
             else:
@@ -1062,30 +1302,97 @@ def run_recon(target, options=None, job_id=None):
     all_hosts = all_hosts[:max_hosts]
 
     # DNS resolution
-    for sub in all_hosts:
-        ips = dns_resolve(sub)
-        hosts_map[sub] = {"hostname": sub, "ips": ips, "open_ports": [], "services": []}
+    try:
+        ex = ThreadPoolExecutor(max_workers=min(max_workers, max(1, len(all_hosts))))
+        try:
+            future_dns = {ex.submit(dns_resolve, sub): sub for sub in all_hosts}
+            pending = set(future_dns.keys())
+            while pending:
+                if check_cancelled() or check_timeout():
+                    # Fill defaults for any remaining
+                    for f in pending:
+                        sub = future_dns[f]
+                        if sub not in hosts_map:
+                            hosts_map[sub] = {"hostname": sub, "ips": [], "open_ports": [], "services": []}
+                    return finalize("cancelled" if check_cancelled() else "timeout")
+                try:
+                    for fut in as_completed(list(pending), timeout=min(2, time_left_seconds(2))):
+                        pending.remove(fut)
+                        sub = future_dns[fut]
+                        try:
+                            ips = fut.result()
+                        except Exception as e:
+                            print(f"DNS resolution error for {sub}: {e}")
+                            ips = []
+                        hosts_map[sub] = {"hostname": sub, "ips": ips, "open_ports": [], "services": []}
+                except FuturesTimeoutError:
+                    # Loop again to re-check timeouts/cancellation
+                    continue
+            # Ensure all hosts have entries
+            for sub in all_hosts:
+                if sub not in hosts_map:
+                    hosts_map[sub] = {"hostname": sub, "ips": [], "open_ports": [], "services": []}
+        finally:
+            try:
+                ex.shutdown(wait=False, cancel_futures=True)
+            except TypeError:
+                ex.shutdown(wait=False)
+    except Exception as e:
+        print(f"Parallel DNS resolution error: {e}")
 
     # Port scanning (if enabled)
     if scan_config.get("enable_port_scan", True):
         ports_to_scan = scan_config.get("ports_to_scan", TOP_PORTS)
         port_timeout = scan_config.get("port_timeout", 2.0)
-        
+        # Build a list of all (host, ip) to scan and run in parallel
+        scan_targets = []
         for host, data in hosts_map.items():
             if check_cancelled() or check_timeout():
                 result["cancelled"] = check_cancelled()
                 result["timeout"] = check_timeout()
-                return result
-            for ip in data["ips"]:
-                if check_cancelled() or check_timeout():
-                    result["cancelled"] = check_cancelled()
-                    result["timeout"] = check_timeout()
-                    return result
-                print(f"Scanning ports for {ip} (timeout: {port_timeout}s)")
-                open_ports, services = simple_port_scan(ip, ports=ports_to_scan, timeout=port_timeout)
-                data["open_ports"].extend(open_ports)
-                data["open_ports"] = list(set(data["open_ports"]))
-                data["services"].extend([f"{s['port']}:{s['banner']}" for s in services])
+                return finalize("cancelled" if check_cancelled() else "timeout")
+            for ip in data.get("ips", []):
+                scan_targets.append((host, ip))
+
+        try:
+            ex = ThreadPoolExecutor(max_workers=min(max_workers, max(1, len(scan_targets))))
+            try:
+                future_ports = {ex.submit(simple_port_scan, ip, ports=ports_to_scan, timeout=port_timeout): (host, ip)
+                                for (host, ip) in scan_targets}
+                pending = set(future_ports.keys())
+                while pending:
+                    if check_cancelled() or check_timeout():
+                        result["cancelled"] = check_cancelled()
+                        result["timeout"] = check_timeout()
+                        return finalize("cancelled" if check_cancelled() else "timeout")
+                    try:
+                        for fut in as_completed(list(pending), timeout=min(2, time_left_seconds(2))):
+                            pending.remove(fut)
+                            host, ip = future_ports[fut]
+                            try:
+                                open_ports, services = fut.result()
+                            except Exception as e:
+                                print(f"Port scan error for {ip}: {e}")
+                                open_ports, services = [], []
+                            data = hosts_map.get(host)
+                            if not data:
+                                continue
+                            data["open_ports"].extend(open_ports)
+                            # dedupe ports safely
+                            try:
+                                data["open_ports"] = sorted(list(set(data["open_ports"])))
+                            except Exception:
+                                data["open_ports"] = list(set(data["open_ports"]))
+                            data["services"].extend([f"{s['port']}:{s['banner']}" for s in services])
+                    except FuturesTimeoutError:
+                        continue
+            finally:
+                try:
+                    ex.shutdown(wait=False, cancel_futures=True)
+                except TypeError:
+                    ex.shutdown(wait=False)
+        except Exception as e:
+            print(f"Parallel port scanning error: {e}")
 
     result["hosts"] = list(hosts_map.values())
 
@@ -1094,24 +1401,62 @@ def run_recon(target, options=None, job_id=None):
         if check_cancelled() or check_timeout():
             result["cancelled"] = check_cancelled()
             result["timeout"] = check_timeout()
-            return result
+            return finalize("cancelled" if check_cancelled() else "timeout")
         tech_urls = [f"https://{domain}", f"http://{domain}"]
-        for url in tech_urls:
+        try:
+            ex = ThreadPoolExecutor(max_workers=2)
             try:
-                tech_data = detect_techstack_from_url(url)
-                if tech_data:
-                    result["tech"][url] = tech_data
-                    break
-            except Exception as e:
-                print(f"Tech detection error for {url}: {str(e)}")
+                fut_map = {ex.submit(detect_techstack_from_url, url): url for url in tech_urls}
+                # Wait briefly and take the first successful result
+                try:
+                    for fut in as_completed(list(fut_map.keys()), timeout=min(10, time_left_seconds(10))):
+                        url = fut_map[fut]
+                        try:
+                            tech_data = fut.result()
+                            if tech_data and not result["tech"]:
+                                result["tech"][url] = tech_data
+                                break
+                        except Exception as e:
+                            print(f"Tech detection error for {url}: {e}")
+                except FuturesTimeoutError:
+                    pass
+            finally:
+                try:
+                    ex.shutdown(wait=False, cancel_futures=True)
+                except TypeError:
+                    ex.shutdown(wait=False)
+        except Exception as e:
+            print(f"Parallel tech detection error: {e}")
 
     # OSINT and public sources (if enabled)
     if scan_config.get("enable_osint", False):
-        if scan_config.get("enable_github_search", False):
-            result["github_hits"] = github_search_code(domain, token=GITHUB_TOKEN)
-        
-        if scan_config.get("enable_pastebin_search", False):
-            result["paste_hits"] = pastebin_search(domain)
+        try:
+            ex = ThreadPoolExecutor(max_workers=2)
+            try:
+                futures = {}
+                if scan_config.get("enable_github_search", False):
+                    futures["github"] = ex.submit(github_search_code, domain, token=GITHUB_TOKEN)
+                if scan_config.get("enable_pastebin_search", False):
+                    futures["pastebin"] = ex.submit(pastebin_search, domain)
+
+                for name, fut in futures.items():
+                    try:
+                        res = fut.result(timeout=time_left_seconds(60))
+                        if name == "github" and isinstance(res, list):
+                            result["github_hits"] = res
+                        elif name == "pastebin" and isinstance(res, list):
+                            result["paste_hits"] = res
+                    except FuturesTimeoutError:
+                        print(f"OSINT task '{name}' timed out for {domain}")
+                    except Exception as e:
+                        print(f"OSINT task '{name}' error for {domain}: {e}")
+            finally:
+                try:
+                    ex.shutdown(wait=False, cancel_futures=True)
+                except TypeError:
+                    ex.shutdown(wait=False)
+        except Exception as e:
+            print(f"Parallel OSINT error: {e}")
 
     
     # Cloud enumeration (if enabled)
@@ -1121,17 +1466,54 @@ def run_recon(target, options=None, job_id=None):
     # CVE mapping (if enabled)
     if scan_config.get("enable_cve_mapping", False) and result.get("tech"):
         software_names = list(result["tech"].keys())
-        for s in software_names[:8]:
-            cves = cve_search(s)
-            if cves:
-                result["cves"][s] = cves
+        try:
+            ex = ThreadPoolExecutor(max_workers=min(8, len(software_names)) or 1)
+            try:
+                fut_map = {ex.submit(cve_search, s): s for s in software_names[:8]}
+                try:
+                    for fut in as_completed(list(fut_map.keys()), timeout=min(20, time_left_seconds(20))):
+                        s = fut_map[fut]
+                        try:
+                            cves = fut.result()
+                            if cves:
+                                result["cves"][s] = cves
+                        except Exception as e:
+                            print(f"CVE search error for {s}: {e}")
+                except FuturesTimeoutError:
+                    pass
+            finally:
+                try:
+                    ex.shutdown(wait=False, cancel_futures=True)
+                except TypeError:
+                    ex.shutdown(wait=False)
+        except Exception as e:
+            print(f"Parallel CVE search error: {e}")
 
     # Shodan lookup (if enabled and configured)
     if scan_config.get("enable_shodan", False) and SHODAN_API_KEY and shodan:
         ips = set(ip for h in result["hosts"] for ip in h.get("ips", []))
         max_shodan_ips = scan_config.get("shodan_ip_limit", 15)
-        for ip in list(ips)[:max_shodan_ips]:
-            result["shodan"][ip] = shodan_lookup_ip(ip)
+        targets = list(ips)[:max_shodan_ips]
+        try:
+            ex = ThreadPoolExecutor(max_workers=min(8, len(targets)) or 1)
+            try:
+                fut_map = {ex.submit(shodan_lookup_ip, ip): ip for ip in targets}
+                try:
+                    for fut in as_completed(list(fut_map.keys()), timeout=min(60, time_left_seconds(60))):
+                        ip = fut_map[fut]
+                        try:
+                            result["shodan"][ip] = fut.result()
+                        except Exception as e:
+                            print(f"Shodan lookup error for {ip}: {e}")
+                except FuturesTimeoutError:
+                    pass
+            finally:
+                try:
+                    ex.shutdown(wait=False, cancel_futures=True)
+                except TypeError:
+                    ex.shutdown(wait=False)
+        except Exception as e:
+            print(f"Parallel Shodan lookup error: {e}")
 
         # Extract CVEs from Shodan results and expose under Vulnerabilities
         shodan_cves = []
@@ -1152,8 +1534,34 @@ def run_recon(target, options=None, job_id=None):
 
     # Phishing vectors (for deep scans)
     if recon_type == "deep" or scan_config.get("enable_typosquatting", False):
-        result["phishing_vectors"]["mx_servers"] = get_mx_records(domain)
-        result["phishing_vectors"]["typosquat_domains"] = get_typosquats_subprocess(domain)
+        try:
+            ex = ThreadPoolExecutor(max_workers=2)
+            try:
+                fut_mx = ex.submit(get_mx_records, domain)
+                fut_typos = ex.submit(get_typosquats_subprocess, domain, time_left_seconds(60))
+                try:
+                    result["phishing_vectors"]["mx_servers"] = fut_mx.result(timeout=time_left_seconds(30))
+                except FuturesTimeoutError:
+                    print(f"MX lookup timed out for {domain}")
+                    result["phishing_vectors"]["mx_servers"] = []
+                except Exception as e:
+                    print(f"MX lookup error for {domain}: {e}")
+                    result["phishing_vectors"]["mx_servers"] = []
+                try:
+                    result["phishing_vectors"]["typosquat_domains"] = fut_typos.result(timeout=time_left_seconds(60))
+                except FuturesTimeoutError:
+                    print(f"dnstwist timed out for {domain}")
+                    result["phishing_vectors"]["typosquat_domains"] = []
+                except Exception as e:
+                    print(f"dnstwist error for {domain}: {e}")
+                    result["phishing_vectors"]["typosquat_domains"] = []
+            finally:
+                try:
+                    ex.shutdown(wait=False, cancel_futures=True)
+                except TypeError:
+                    ex.shutdown(wait=False)
+        except Exception as e:
+            print(f"Parallel phishing vectors error for {domain}: {e}")
 
     # SpiderFoot Integration
     if options and options.get("use_spiderfoot"):
@@ -1167,6 +1575,8 @@ def run_recon(target, options=None, job_id=None):
                 "normal": 180, # 3 minutes
                 "deep": 300    # 5 minutes
             }.get(recon_type, 120)
+            # Bound SpiderFoot run by remaining global time as well
+            sf_timeout = max(5, min(sf_timeout, time_left_seconds(sf_timeout)))
             spiderfoot_result = run_spiderfoot_subprocess(domain, sf_output_dir, timeout_seconds=sf_timeout)
             result["spiderfoot_events"].append(spiderfoot_result)
         except Exception as e:
@@ -1202,7 +1612,7 @@ def run_recon(target, options=None, job_id=None):
 
     # Calculate final duration and status
     end_time = datetime.now(timezone.utc)
-    result["end_time"] = end_time.isoformat() + "Z"
+    result["end_time"] = end_time.strftime("%Y-%m-%dT%H:%M:%SZ")
     result["duration_seconds"] = int((end_time - start_time).total_seconds())
     result["duration_formatted"] = format_duration(result["duration_seconds"])
     
@@ -1389,6 +1799,274 @@ def api_enhance_with_spiderfoot(job_id):
             modules=sf_modules,
             seed_data=injection_data
         )
+        
+        # Cross-reference with base results (diffs & correlations)
+        try:
+            base_subs = set(original_results.get("subdomains", []) or [])
+            base_ips = set(extract_all_ips(original_results) or [])
+            base_emails = set((original_results.get("harvester") or {}).get("emails", []) or [])
+
+            events = enhanced_results.get("parsed_events") or []
+            # Bound processing to keep enhancement fast
+            events = events[:500]
+
+            new_subs = set()
+            new_ips = set()
+            new_emails = set()
+            by_type_counts = {}
+
+            # Pre-build host and IP indices for correlation
+            hosts = original_results.get("hosts", []) or []
+            host_index = {h.get("hostname"): set(h.get("ips", []) or []) for h in hosts if h.get("hostname")}
+            host_corr = {h.get("hostname"): {"events_count": 0, "event_types": {}, "examples": []} for h in hosts if h.get("hostname")}
+
+            # Helper regexes
+            ipv4_re = re.compile(r"\b(?:(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)(?:\\.(?!$)|$)){4}\b")
+            email_re = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+
+            def looks_like_subdomain(val: str) -> bool:
+                try:
+                    v = str(val).lower()
+                    return v.endswith(domain.lower()) and v != domain.lower() and "." in v
+                except Exception:
+                    return False
+
+            for ev in events:
+                try:
+                    etype = ev.get("type") or ev.get("_type") or "UNKNOWN"
+                    data = ev.get("data") or ev.get("_data") or ""
+                    module = ev.get("module") or ev.get("_module") or "unknown"
+                except Exception:
+                    continue
+
+                # Aggregate counts by type
+                by_type_counts[etype] = by_type_counts.get(etype, 0) + 1
+
+                # Diff detection
+                try:
+                    dstr = str(data)
+                    # Direct event-type handling to capture extras precisely
+                    et_up = (etype or "").upper()
+                    if et_up in ("INTERNET_NAME", "INTERNET_NAME_UNRESOLVED", "INTERNET_NAME_HIJACKABLE", "AFFILIATE_INTERNET_NAME"):
+                        val = dstr.strip().lower()
+                        if looks_like_subdomain(val) and val not in base_subs:
+                            new_subs.add(val)
+                    if et_up == "EMAILADDR":
+                        if dstr not in base_emails:
+                            new_emails.add(dstr)
+                    if et_up in ("IP_ADDRESS", "IPV6_ADDRESS"):
+                        if dstr not in base_ips:
+                            new_ips.add(dstr)
+                    # emails
+                    for m in email_re.findall(dstr):
+                        if m not in base_emails:
+                            new_emails.add(m)
+                    # ipv4
+                    for m in ipv4_re.findall(dstr):
+                        if m not in base_ips:
+                            new_ips.add(m)
+                    # subdomain heuristic
+                    tokens = re.split(r"[^A-Za-z0-9._-]", dstr)
+                    for tok in tokens:
+                        if looks_like_subdomain(tok) and tok not in base_subs:
+                            new_subs.add(tok.lower())
+                except Exception:
+                    pass
+
+                # Correlate to known hosts by hostname/IP mention in data
+                try:
+                    for host, ips in host_index.items():
+                        related = False
+                        if host and host in str(data):
+                            related = True
+                        else:
+                            for ip in ips:
+                                if ip and ip in str(data):
+                                    related = True
+                                    break
+                        if related:
+                            corr = host_corr.get(host)
+                            if corr is None:
+                                continue
+                            corr["events_count"] += 1
+                            corr["event_types"][etype] = corr["event_types"].get(etype, 0) + 1
+                            if len(corr["examples"]) < 5:
+                                corr["examples"].append({"type": etype, "module": module, "data": (str(data)[:220])})
+                except Exception:
+                    pass
+
+            enhanced_results["diffs"] = {
+                "new_subdomains": sorted(list(new_subs))[:50],
+                "new_ips": sorted(list(new_ips))[:50],
+                "new_emails": sorted(list(new_emails))[:50]
+            }
+            enhanced_results["correlations"] = {
+                "by_host": host_corr,
+                "by_type": by_type_counts
+            }
+            enhanced_results["analysis_limits"] = {
+                "parsed_events_processed": len(events),
+                "examples_per_host_cap": 5,
+                "diffs_cap": 50
+            }
+
+            # Lightweight risk scoring (overall and per-host)
+            try:
+                # Event-type weights (generic)
+                weights = {
+                    "VULNERABILITY": 3,
+                    "LEAK": 2,
+                    "CREDENTIAL": 2,
+                    "S3": 2,
+                    "BUCKET": 2,
+                    "BLACKLIST": 3,
+                    "MALICIOUS": 3,
+                    "CO_HOSTED": 1,
+                    "ANALYTICS": 1,
+                    "TCP_PORT_OPEN": 1
+                }
+
+                def weight_for_type(t: str) -> int:
+                    t = (t or "").upper()
+                    for key, w in weights.items():
+                        if key in t:
+                            return w
+                    return 0
+
+                overall_score = 0
+                reasons = []
+                for et, cnt in (by_type_counts or {}).items():
+                    w = weight_for_type(et)
+                    if w:
+                        reasons.append({"type": et, "count": cnt, "weight": w, "score": cnt * w})
+                        overall_score += cnt * w
+
+                # Bonus for diffs (new findings)
+                try:
+                    if enhanced_results.get("diffs", {}).get("new_emails"):
+                        overall_score += 1
+                    if enhanced_results.get("diffs", {}).get("new_ips"):
+                        overall_score += 1
+                    if enhanced_results.get("diffs", {}).get("new_subdomains"):
+                        overall_score += 1
+                except Exception:
+                    pass
+
+                reasons = sorted(reasons, key=lambda x: x.get("score", 0), reverse=True)[:5]
+
+                def level_for_score(s: int) -> str:
+                    if s >= 12:
+                        return "Critical"
+                    if s >= 8:
+                        return "High"
+                    if s >= 4:
+                        return "Medium"
+                    return "Low"
+
+                per_host = {}
+                for host, corr in host_corr.items():
+                    hscore = 0
+                    htypes = []
+                    for et, cnt in (corr.get("event_types") or {}).items():
+                        w = weight_for_type(et)
+                        if w:
+                            htypes.append({"type": et, "count": cnt, "weight": w, "score": cnt * w})
+                            hscore += cnt * w
+                    htypes = sorted(htypes, key=lambda x: x.get("score", 0), reverse=True)[:3]
+                    if hscore:
+                        per_host[host] = {"score": hscore, "level": level_for_score(hscore), "top_types": htypes}
+
+                enhanced_results["risk"] = {
+                    "overall": {
+                        "score": overall_score,
+                        "level": level_for_score(overall_score),
+                        "reasons": reasons
+                    },
+                    "per_host": per_host
+                }
+            except Exception:
+                pass
+
+            # Build enhancements (only new, deduped vs custom results)
+            try:
+                # Construct baseline URL sets from custom pipeline results
+                base_github = set()
+                for gh in (original_results.get("github_hits") or []):
+                    try:
+                        if isinstance(gh, str):
+                            base_github.add(gh)
+                        elif isinstance(gh, dict):
+                            url = gh.get("url") or gh.get("html_url") or gh.get("repository") or ""
+                            if url:
+                                base_github.add(str(url))
+                    except Exception:
+                        continue
+                base_paste = set()
+                for p in (original_results.get("paste_hits") or []):
+                    try:
+                        if isinstance(p, str):
+                            base_paste.add(p)
+                        elif isinstance(p, dict):
+                            url = p.get("url") or ""
+                            if url:
+                                base_paste.add(str(url))
+                    except Exception:
+                        continue
+                # Analytics baseline not explicitly tracked in custom results
+                base_analytics = set()
+
+                extra_github = set()
+                extra_pastebin = set()
+                extra_breaches = []  # list of {type, data}
+                extra_analytics = set()
+                url_re = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
+
+                for ev in events:
+                    et = (ev.get("type") or ev.get("_type") or "").upper()
+                    data = str(ev.get("data") or ev.get("_data") or "")
+                    mod = (ev.get("module") or ev.get("_module") or "").lower()
+
+                    # GitHub references (extract URLs)
+                    if et in ("PUBLIC_CODE_REPO",) or mod == "sfp_github" or "github.com" in data:
+                        urls = url_re.findall(data) or ([data] if data.startswith("http") else [])
+                        for u in urls:
+                            if u not in base_github:
+                                extra_github.add(u)
+
+                    # Pastebin / leak URLs (extract URLs)
+                    if et in ("LEAKSITE_URL",) or "pastebin.com" in data or "ghostbin" in data or "hastebin" in data:
+                        urls = url_re.findall(data) or ([data] if data.startswith("http") else [])
+                        for u in urls:
+                            if u not in base_paste:
+                                extra_pastebin.add(u)
+
+                    # Breaches from HIBP or similar
+                    if et in ("EMAILADDR_COMPROMISED", "PASSWORD_COMPROMISED"):
+                        item = {"type": et, "data": data}
+                        # Deduplicate by tuple
+                        if item not in extra_breaches:
+                            extra_breaches.append(item)
+
+                    # Analytics IDs
+                    if et == "WEB_ANALYTICS_ID":
+                        if data and data not in base_analytics:
+                            extra_analytics.add(data)
+
+                enhancements = {
+                    "extra_subdomains": enhanced_results.get("diffs", {}).get("new_subdomains", []),
+                    "extra_ips": enhanced_results.get("diffs", {}).get("new_ips", []),
+                    "extra_emails": enhanced_results.get("diffs", {}).get("new_emails", []),
+                    "extra_github": sorted(list(extra_github))[:50],
+                    "extra_pastebin": sorted(list(extra_pastebin))[:50],
+                    "extra_breaches": extra_breaches[:50],
+                    "extra_analytics": sorted(list(extra_analytics))[:50]
+                }
+                enhanced_results["enhancements"] = enhancements
+            except Exception:
+                pass
+        except Exception as _e:
+            # Non-fatal; keep base enhanced result
+            enhanced_results.setdefault("warnings", []).append("crossref_failed")
         
         # Store enhanced results
         job["enhanced_results"] = enhanced_results

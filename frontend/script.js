@@ -965,11 +965,118 @@ const UIModule = {
             tabContent.appendChild(sfPanel);
         }
 
-        // Update panel content
+        // Normalize payload shape from API: { success, modules_used, data_injected, results }
+        const payload = (enhancedData && enhancedData.results) ? enhancedData : { results: enhancedData };
+        const res = payload.results || {};
+        const modules = payload.modules_used || res.modules_run || [];
+        const dataInjected = payload.data_injected || {};
+        const diffs = res.diffs || {};
+        const correlations = res.correlations || {};
+        const byType = (res.summary && res.summary.by_type) || correlations.by_type || {};
+        const eventsFound = res.events_found || (Array.isArray(res.parsed_events) ? res.parsed_events.length : (Array.isArray(res.events_sample) ? res.events_sample.length : 0));
+        const risk = (res.risk && res.risk.overall) || null;
+        const enh = res.enhancements || {};
+        
+        const kpiCard = (label, value, icon = 'fas fa-info-circle') => `
+            <div class="summary-card">
+                <div class="summary-card-icon"><i class="${icon}"></i></div>
+                <div class="summary-card-value">${value}</div>
+                <div class="summary-card-label">${label}</div>
+            </div>`;
+
+        const topTypes = Object.entries(byType)
+            .sort((a,b) => b[1]-a[1])
+            .slice(0,5)
+            .map(([t,c]) => `<span class="badge info mr-1 mb-1">${t}: ${c}</span>`)
+            .join(' ');
+
+        // Correlations by host (compact)
+        let corrHtml = '';
+        const byHost = correlations.by_host || {};
+        const topHosts = Object.entries(byHost)
+            .map(([h, c]) => ({ host: h, count: (c && c.events_count) || 0, types: c && c.event_types || {}, examples: (c && c.examples) || [] }))
+            .sort((a,b) => b.count - a.count)
+            .slice(0, 5);
+        if (topHosts.length > 0) {
+            corrHtml = topHosts.map(h => `
+                <div class="overview-card mb-2">
+                    <h4><i class="fas fa-server"></i> ${h.host}</h4>
+                    <div class="mb-1"><strong>SpiderFoot Findings:</strong> ${h.count}</div>
+                    <div class="mb-1">
+                        ${(Object.entries(h.types).sort((a,b)=>b[1]-a[1]).slice(0,3).map(([t,c]) => `<span class="badge info mr-1 mb-1">${t}: ${c}</span>`).join(' ')) || '<span class="text-secondary">No type breakdown</span>'}
+                    </div>
+                    ${h.examples && h.examples.length ? `
+                        <div class="text-secondary" style="font-size: 0.85rem;">
+                            ${h.examples.map(ex => `<div class="mt-1">• <span class="text-mono">${(ex.data || '').toString().slice(0,180)}</span></div>`).join('')}
+                        </div>` : ''}
+                </div>
+            `).join('');
+        } else {
+            corrHtml = '<div class="text-muted">No per-host correlations found</div>';
+        }
+
+        // Notable findings (risk reasons)
+        let notableHtml = '';
+        if (risk && Array.isArray(risk.reasons) && risk.reasons.length) {
+            notableHtml = risk.reasons.map(r => `<div class="mb-1">• <strong>${r.type}</strong> — ${r.count} evt (w=${r.weight})</div>`).join('');
+        } else {
+            notableHtml = '<div class="text-muted">No notable findings extracted</div>';
+        }
+
+
+        // Build Extra Findings lists (limited previews)
+        const listPreview = (arr, n = 5) => (arr || []).slice(0, n).map(x => `<div class="text-mono" style="font-size:0.85rem;">• ${UtilsModule.sanitizeHtml(String(x))}</div>`).join('') || '<div class="text-muted">None</div>';
+
+        const breachesPreview = (arr, n = 5) => (arr || []).slice(0, n).map(x => `<div class="text-mono" style="font-size:0.85rem;">• ${UtilsModule.sanitizeHtml(`${x.type}: ${x.data}`)}</div>`).join('') || '<div class="text-muted">None</div>';
+
+        const extrasHtml = `
+            <div class="overview-card">
+                <h4><i class="fas fa-plus-circle"></i> SpiderFoot Extra Findings</h4>
+                <div class="summary-grid mb-1">
+                    ${kpiCard('Extra Subdomains', (enh.extra_subdomains||[]).length, 'fas fa-sitemap')}
+                    ${kpiCard('Extra IPs', (enh.extra_ips||[]).length, 'fas fa-network-wired')}
+                    ${kpiCard('Extra Emails', (enh.extra_emails||[]).length, 'fas fa-envelope')}
+                    ${kpiCard('GitHub Links', (enh.extra_github||[]).length, 'fab fa-github')}
+                    ${kpiCard('Pastes', (enh.extra_pastebin||[]).length, 'fas fa-paste')}
+                    ${kpiCard('Breaches', (enh.extra_breaches||[]).length, 'fas fa-user-shield')}
+                    ${kpiCard('Analytics IDs', (enh.extra_analytics||[]).length, 'fas fa-chart-line')}
+                </div>
+                <div class="overview-grid">
+                    <div class="overview-card"><h4>Subdomains</h4>${listPreview(enh.extra_subdomains)}</div>
+                    <div class="overview-card"><h4>IPs</h4>${listPreview(enh.extra_ips)}</div>
+                    <div class="overview-card"><h4>Emails</h4>${listPreview(enh.extra_emails)}</div>
+                    <div class="overview-card"><h4>GitHub</h4>${listPreview(enh.extra_github)}</div>
+                    <div class="overview-card"><h4>Pastes</h4>${listPreview(enh.extra_pastebin)}</div>
+                    <div class="overview-card"><h4>Breaches</h4>${breachesPreview(enh.extra_breaches)}</div>
+                    <div class="overview-card"><h4>Analytics</h4>${listPreview(enh.extra_analytics)}</div>
+                </div>
+            </div>`;
+
+        // Update panel content with insights view
         sfPanel.innerHTML = `
             <div class="spiderfoot-results">
                 <h4>SpiderFoot Enhanced Analysis</h4>
-                <pre>${JSON.stringify(enhancedData, null, 2)}</pre>
+                <div class="summary-grid mb-2">
+                    ${kpiCard('Events Found', eventsFound, 'fas fa-stream')}
+                    ${kpiCard('Modules Used', modules.length, 'fas fa-cubes')}
+                    ${kpiCard('New Subdomains', (diffs.new_subdomains||[]).length, 'fas fa-sitemap')}
+                    ${kpiCard('New IPs', (diffs.new_ips||[]).length, 'fas fa-network-wired')}
+                    ${kpiCard('New Emails', (diffs.new_emails||[]).length, 'fas fa-envelope')}
+                </div>
+                <div class="mt-3">
+                    ${extrasHtml}
+                </div>
+
+                <div class="mt-3">
+                    <h4>Correlations (Top Hosts)</h4>
+                    ${corrHtml}
+                </div>
+                <div class="mt-3">
+                    <details>
+                        <summary class="text-primary">Show raw SpiderFoot enhancement payload</summary>
+                        <pre style="margin-top:8px;">${UtilsModule.sanitizeHtml(JSON.stringify(enhancedData, null, 2))}</pre>
+                    </details>
+                </div>
             </div>
         `;
 
@@ -1037,7 +1144,6 @@ const UIModule = {
         // Create a UI-filtered copy of results strictly limited to selected services
         const filtered = DataModule.filterResultsByServices(results, services);
         DataModule.renderResults(filtered);
-        this.showToast('Scan completed successfully!', 'success');
     },
 
     updateStatus(text, status) {
@@ -1293,11 +1399,28 @@ const DataModule = {
         // Target Information
         const targetInfo = document.getElementById('targetInfo');
         if (targetInfo) {
+            const status = (results.status || 'completed').toLowerCase();
+            let badgeClass = 'success';
+            let badgeText = 'Completed';
+            if (status === 'timeout') { badgeClass = 'warning'; badgeText = 'Timed out (Partial Results)'; }
+            else if (status === 'cancelled') { badgeClass = 'warning'; badgeText = 'Cancelled (Partial Results)'; }
+            else if (status === 'error') { badgeClass = 'error'; badgeText = 'Failed'; }
+            const duration = results.duration_formatted || UtilsModule.formatDuration(Math.max(1, ((Date.now() - (AppState.startTime || Date.now()))/1000)|0));
+            const warnings = Array.isArray(results.warnings) ? results.warnings : [];
+            const warnHtml = warnings.length ? `
+                <div class="alert warning" style="margin-top:8px;">
+                    ${warnings.map(w => `<div>${UtilsModule.sanitizeHtml(w)}</div>`).join('')}
+                </div>
+            ` : '';
+            const tsRaw = results.timestamp || results.start_time || results.started || results.end_time || results.finished;
+            const tsDate = UtilsModule.parseIsoDate(tsRaw);
+            const tsDisplay = tsDate ? tsDate.toLocaleString() : (tsRaw ? String(tsRaw) : 'N/A');
             targetInfo.innerHTML = `
                 <div class="mb-2"><strong>Domain:</strong> ${results.target}</div>
-                <div class="mb-2"><strong>Scan Date:</strong> ${new Date(results.timestamp).toLocaleString()}</div>
-                <div class="mb-2"><strong>Duration:</strong> ${this.calculateDuration()}</div>
-                <div class="mb-2"><strong>Status:</strong> <span class="badge success">Completed</span></div>
+                <div class="mb-2"><strong>Scan Date:</strong> ${tsDisplay}</div>
+                <div class="mb-2"><strong>Duration:</strong> ${duration}</div>
+                <div class="mb-2"><strong>Status:</strong> <span class="badge ${badgeClass}">${badgeText}</span></div>
+                ${warnHtml}
             `;
         }
 
@@ -1310,6 +1433,9 @@ const DataModule = {
             if (sv.portScan) {
                 parts.push(`<div class=\"mb-2\"><strong>Live Hosts:</strong> ${results.hosts?.length || 0}</div>`);
                 parts.push(`<div class=\"mb-2\"><strong>Services:</strong> ${this.getTotalServices(results.hosts)}</div>`);
+                // Unique IPs across all hosts
+                const uniqIps = DataModule.getUniqueIPsCount(results.hosts || []);
+                parts.push(`<div class=\"mb-2\"><strong>Unique IPs:</strong> ${uniqIps}</div>`);
             }
             if (sv.techFingerprint) parts.push(`<div class=\"mb-2\"><strong>Technologies:</strong> ${Object.keys(results.tech || {}).length}</div>`);
             // SpiderFoot status (if present) can be shown regardless as it's an enhancement step
@@ -1663,6 +1789,12 @@ const DataModule = {
         return hosts.reduce((total, host) => total + (host.open_ports?.length || 0), 0);
     },
 
+    getUniqueIPsCount(hosts) {
+        const set = new Set();
+        (hosts || []).forEach(h => (h.ips || []).forEach(ip => set.add(ip)));
+        return set.size;
+    },
+
     getSummaryStats(results) {
         return {
             subdomains: results.subdomains?.length || 0,
@@ -1985,6 +2117,44 @@ const UtilsModule = {
             minute: '2-digit'
         };
         return new Date(date).toLocaleDateString(undefined, { ...defaultOptions, ...options });
+    },
+
+    // Robust ISO date parsing that tolerates minor format differences
+    parseIsoDate(input) {
+        if (!input) return null;
+        try {
+            if (input instanceof Date) {
+                return isNaN(input.getTime()) ? null : input;
+            }
+            if (typeof input === 'number') {
+                const dNum = new Date(input);
+                return isNaN(dNum.getTime()) ? null : dNum;
+            }
+            let str = String(input).trim();
+            if (!str) return null;
+            // Fix common bad pattern "+00:00Z" -> "Z"
+            str = str.replace(/\+00:00Z$/i, 'Z');
+            // If basic UTC compact format like 20240101T120102Z
+            const m = str.match(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/);
+            if (m) {
+                const d = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]));
+                return isNaN(d.getTime()) ? null : d;
+            }
+            // If no timezone provided but looks like ISO, assume Z
+            if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(str)) {
+                str += 'Z';
+            }
+            let d = new Date(str);
+            if (!isNaN(d.getTime())) return d;
+            // Try adding Z if missing
+            if (!/[zZ]|[\+\-]\d{2}:?\d{2}$/.test(str)) {
+                d = new Date(str + 'Z');
+                if (!isNaN(d.getTime())) return d;
+            }
+            return null;
+        } catch {
+            return null;
+        }
     },
 
     // String Utilities
